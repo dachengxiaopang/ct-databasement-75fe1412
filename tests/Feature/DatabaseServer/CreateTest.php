@@ -1,0 +1,493 @@
+<?php
+
+use App\Livewire\DatabaseServer\Create;
+use App\Models\DatabaseServer;
+use App\Models\User;
+use App\Models\Volume;
+use App\Services\Backup\Databases\DatabaseProvider;
+use Livewire\Livewire;
+
+test('can create database server', function (array $config) {
+    $user = User::factory()->create();
+    $volume = Volume::factory()->local()->create(['name' => 'Test Volume']);
+
+    $component = Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.name', $config['name'])
+        ->set('form.database_type', $config['type'])
+        ->set('form.description', 'Test database')
+        ->set('form.backups.0.volume_id', $volume->id)
+        ->set('form.backups.0.backup_schedule_id', dailySchedule()->id)
+        ->set('form.backups.0.retention_days', 14);
+
+    // Set type-specific fields
+    if ($config['type'] === 'sqlite') {
+        foreach ($config['database_names'] as $i => $name) {
+            $component->set("form.backups.0.database_names.{$i}", $name);
+        }
+    } elseif ($config['type'] === 'redis') {
+        $component
+            ->set('form.host', $config['host'])
+            ->set('form.port', $config['port']);
+    } else {
+        $component
+            ->set('form.host', $config['host'])
+            ->set('form.port', $config['port'])
+            ->set('form.username', 'dbuser')
+            ->set('form.password', 'secret123')
+            ->set('form.backups.0.database_names.0', 'myapp_production');
+    }
+
+    $component->call('save')
+        ->assertRedirect(route('database-servers.index'));
+
+    $this->assertDatabaseHas('database_servers', [
+        'name' => $config['name'],
+        'database_type' => $config['type'],
+    ]);
+
+    $server = DatabaseServer::where('name', $config['name'])->first();
+
+    if ($config['type'] === 'sqlite') {
+        expect($server->backups->first()->database_names)->toBe(['/data/app.sqlite']);
+        expect($server->host)->toBeNull();
+        expect($server->username)->toBeNull();
+    } else {
+        expect($server->host)->toBe($config['host']);
+        expect($server->port)->toBe($config['port']);
+    }
+
+    $this->assertDatabaseHas('backups', [
+        'database_server_id' => $server->id,
+        'volume_id' => $volume->id,
+        'backup_schedule_id' => dailySchedule()->id,
+        'retention_days' => 14,
+    ]);
+})->with('database server configs');
+
+test('can create database server with backups disabled', function () {
+    $user = User::factory()->create();
+
+    Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.name', 'MySQL Server No Backup')
+        ->set('form.database_type', 'mysql')
+        ->set('form.host', 'mysql.example.com')
+        ->set('form.port', 3306)
+        ->set('form.username', 'dbuser')
+        ->set('form.password', 'secret123')
+        ->set('form.backups_enabled', false)
+        ->call('save')
+        ->assertHasNoErrors()
+        ->assertRedirect(route('database-servers.index'));
+
+    $this->assertDatabaseHas('database_servers', [
+        'name' => 'MySQL Server No Backup',
+        'database_type' => 'mysql',
+        'backups_enabled' => false,
+    ]);
+
+    $server = DatabaseServer::where('name', 'MySQL Server No Backup')->first();
+
+    // No backup configuration should be created when backups are disabled
+    $this->assertDatabaseMissing('backups', [
+        'database_server_id' => $server->id,
+    ]);
+});
+
+test('can create database server with retention policy', function (array $config) {
+    $user = User::factory()->create();
+    $volume = Volume::factory()->local()->create(['name' => 'Test Volume']);
+
+    $component = Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.name', 'Test Server')
+        ->set('form.database_type', 'mysql')
+        ->set('form.host', 'mysql.example.com')
+        ->set('form.port', 3306)
+        ->set('form.username', 'dbuser')
+        ->set('form.password', 'secret123')
+        ->set('form.backups.0.database_names.0', 'myapp_production')
+        ->set('form.backups.0.volume_id', $volume->id)
+        ->set('form.backups.0.backup_schedule_id', dailySchedule()->id)
+        ->set('form.backups.0.retention_policy', $config['policy']);
+
+    // Set policy-specific fields
+    foreach ($config['form_fields'] as $field => $value) {
+        $component->set($field, $value);
+    }
+
+    $component->call('save')
+        ->assertHasNoErrors()
+        ->assertRedirect(route('database-servers.index'));
+
+    $server = DatabaseServer::where('name', 'Test Server')->first();
+
+    $this->assertDatabaseHas('backups', array_merge(
+        ['database_server_id' => $server->id, 'volume_id' => $volume->id],
+        $config['expected_backup']
+    ));
+})->with('retention policies');
+
+test('cannot create database server with GFS retention when all tiers are empty', function () {
+    $user = User::factory()->create();
+    $volume = Volume::factory()->local()->create(['name' => 'GFS Validation Test Volume']);
+
+    Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.name', 'GFS Empty Tiers Server')
+        ->set('form.database_type', 'mysql')
+        ->set('form.host', 'mysql.example.com')
+        ->set('form.port', 3306)
+        ->set('form.username', 'dbuser')
+        ->set('form.password', 'secret123')
+        ->set('form.backups.0.database_names.0', 'myapp_production')
+        ->set('form.backups.0.volume_id', $volume->id)
+        ->set('form.backups.0.backup_schedule_id', dailySchedule()->id)
+        ->set('form.backups.0.retention_policy', 'gfs')
+        ->set('form.backups.0.gfs_keep_daily', null)
+        ->set('form.backups.0.gfs_keep_weekly', null)
+        ->set('form.backups.0.gfs_keep_monthly', null)
+        ->call('save')
+        ->assertHasErrors(['form.backups.0.gfs_keep_daily']);
+
+    $this->assertDatabaseMissing('database_servers', [
+        'name' => 'GFS Empty Tiers Server',
+    ]);
+});
+
+test('can test database connection', function (bool $success, string $message) {
+    $user = User::factory()->create();
+
+    $mock = Mockery::mock(DatabaseProvider::class);
+    $mock->shouldReceive('testConnectionForServer')
+        ->once()
+        ->andReturn(['success' => $success, 'message' => $message, 'details' => []]);
+    app()->instance(DatabaseProvider::class, $mock);
+
+    Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.database_type', 'mysql')
+        ->set('form.host', 'mysql.example.com')
+        ->set('form.port', 3306)
+        ->set('form.username', 'dbuser')
+        ->set('form.password', 'secret123')
+        ->call('testConnection')
+        ->assertSet('form.connectionTestSuccess', $success)
+        ->assertSet('form.connectionTestMessage', $message);
+})->with([
+    'success' => [true, 'Connection successful'],
+    'failure' => [false, 'Connection refused'],
+]);
+
+test('path-based connection test fails without database paths', function (string $type, string $expectedMessage) {
+    $user = User::factory()->create();
+
+    $component = $type === 'firebird'
+        ? Livewire::actingAs($user)
+            ->test(Create::class)
+            ->set('form.name', 'Firebird Server')
+            ->set('form.database_type', 'firebird')
+            ->set('form.host', 'firebird.example.com')
+            ->set('form.port', 3050)
+            ->set('form.username', 'sysdba')
+            ->set('form.password', 'masterkey')
+        : Livewire::actingAs($user)->test(Create::class)->set('form.database_type', $type);
+
+    $component
+        ->call('testConnection')
+        ->assertSet('form.connectionTestSuccess', false)
+        ->assertSet('form.connectionTestMessage', $expectedMessage);
+})->with([
+    'sqlite' => ['sqlite', 'Add at least one SQLite database path before testing the connection.'],
+    'firebird' => ['firebird', 'Add at least one Firebird database path before testing the connection.'],
+]);
+
+test('path-based connection test succeeds with valid database path', function (string $type, string $path) {
+    $user = User::factory()->create();
+
+    $mock = Mockery::mock(DatabaseProvider::class);
+    $mock->shouldReceive('testConnectionForServer')
+        ->once()
+        ->andReturn(['success' => true, 'message' => 'Connection successful', 'details' => []]);
+    app()->instance(DatabaseProvider::class, $mock);
+
+    $component = $type === 'firebird'
+        ? Livewire::actingAs($user)
+            ->test(Create::class)
+            ->set('form.name', 'Firebird Server')
+            ->set('form.database_type', 'firebird')
+            ->set('form.host', 'firebird.example.com')
+            ->set('form.port', 3050)
+            ->set('form.username', 'sysdba')
+            ->set('form.password', 'masterkey')
+        : Livewire::actingAs($user)->test(Create::class)->set('form.database_type', $type);
+
+    $component
+        ->set('form.backups.0.database_names.0', $path)
+        ->call('testConnection')
+        ->assertSet('form.connectionTestSuccess', true)
+        ->assertSet('form.connectionTestMessage', 'Connection successful');
+})->with([
+    'sqlite' => ['sqlite', '/data/app.sqlite'],
+    'firebird' => ['firebird', '/var/lib/firebird/data/main.fdb'],
+]);
+
+test('sqlite test connection reports failure', function () {
+    $user = User::factory()->create();
+
+    $mock = Mockery::mock(DatabaseProvider::class);
+    $mock->shouldReceive('testConnectionForServer')
+        ->once()
+        ->andReturn(['success' => false, 'message' => 'File not found: /data/app.sqlite', 'details' => []]);
+    app()->instance(DatabaseProvider::class, $mock);
+
+    Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.database_type', 'sqlite')
+        ->set('form.backups.0.database_names.0', '/data/app.sqlite')
+        ->call('testConnection')
+        ->assertSet('form.connectionTestSuccess', false)
+        ->assertSet('form.connectionTestMessage', 'File not found: /data/app.sqlite');
+});
+
+test('can add and remove SQLite database paths', function () {
+    $user = User::factory()->create();
+
+    Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.database_type', 'sqlite')
+        ->assertSet('form.backups.0.database_names', [''])
+        ->set('form.backups.0.database_names.0', '/data/app.sqlite')
+        ->call('addDatabasePath', 0)
+        ->assertCount('form.backups.0.database_names', 2)
+        ->set('form.backups.0.database_names.1', '/data/other.sqlite')
+        ->call('removeDatabasePath', 0, 0)
+        ->assertCount('form.backups.0.database_names', 1)
+        ->assertSet('form.backups.0.database_names.0', '/data/other.sqlite');
+});
+
+test('can create database server with dump flags', function () {
+    $user = User::factory()->create();
+    $volume = Volume::factory()->local()->create(['name' => 'Test Volume']);
+
+    Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.name', 'MySQL With Flags')
+        ->set('form.database_type', 'mysql')
+        ->set('form.host', 'mysql.example.com')
+        ->set('form.port', 3306)
+        ->set('form.username', 'dbuser')
+        ->set('form.password', 'secret123')
+        ->set('form.dump_flags', '--no-tablespaces --column-statistics=0')
+        ->set('form.backups.0.database_names.0', 'myapp')
+        ->set('form.backups.0.volume_id', $volume->id)
+        ->set('form.backups.0.backup_schedule_id', dailySchedule()->id)
+        ->set('form.backups.0.retention_days', 14)
+        ->call('save')
+        ->assertHasNoErrors()
+        ->assertRedirect(route('database-servers.index'));
+
+    $server = DatabaseServer::where('name', 'MySQL With Flags')->first();
+
+    expect($server->getExtraConfig('dump_flags'))
+        ->toBe('--no-tablespaces --column-statistics=0');
+});
+
+test('can create mysql database server with ssl_enabled', function () {
+    $user = User::factory()->create();
+    $volume = Volume::factory()->local()->create(['name' => 'Test Volume']);
+
+    Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.name', 'MySQL With SSL')
+        ->set('form.database_type', 'mysql')
+        ->set('form.host', 'mysql.example.com')
+        ->set('form.port', 3306)
+        ->set('form.username', 'dbuser')
+        ->set('form.password', 'secret123')
+        ->set('form.ssl_enabled', true)
+        ->set('form.backups.0.database_names.0', 'myapp')
+        ->set('form.backups.0.volume_id', $volume->id)
+        ->set('form.backups.0.backup_schedule_id', dailySchedule()->id)
+        ->set('form.backups.0.retention_days', 14)
+        ->call('save')
+        ->assertHasNoErrors();
+
+    $server = DatabaseServer::where('name', 'MySQL With SSL')->first();
+
+    expect($server->getExtraConfig('ssl_enabled'))->toBeTrue();
+});
+
+test('backup summary is incomplete until volume and schedule are set, then renders the full plan', function () {
+    $user = User::factory()->create();
+    $volume = Volume::factory()->local()->create(['name' => 'Prod Backups']);
+
+    $component = Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.database_type', 'mysql')
+        ->set('form.connectionTestSuccess', true);
+
+    $isComplete = fn () => \App\Livewire\Forms\BackupForm::isComplete(
+        $component->get('form')->backups[0],
+        \App\Enums\DatabaseType::MYSQL,
+    );
+
+    // No volume, no schedule → incomplete warning
+    expect($isComplete())->toBeFalse();
+    $component->assertSee('Configuration incomplete');
+
+    // Fill everything required for the summary
+    $component
+        ->set('form.backups.0.volume_id', $volume->id)
+        ->set('form.backups.0.backup_schedule_id', dailySchedule()->id)
+        ->set('form.backups.0.database_selection_mode', 'all')
+        ->set('form.backups.0.retention_policy', 'days')
+        ->set('form.backups.0.retention_days', 30);
+
+    expect($isComplete())->toBeTrue();
+
+    $component
+        ->assertDontSee('Configuration incomplete')
+        ->assertSee('Summary')
+        ->assertSee('all databases')
+        ->assertSee('Prod Backups')
+        ->assertSee('Every day at 2:00am (Daily)')
+        ->assertSee('the last 30 days');
+});
+
+test('retention summary text adapts to each retention policy', function () {
+    $user = User::factory()->create();
+
+    $component = Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.database_type', 'mysql');
+
+    $summary = fn () => \App\Livewire\Forms\BackupForm::retentionSummary(
+        $component->get('form')->backups[0],
+    );
+
+    $component->set('form.backups.0.retention_policy', 'days')->set('form.backups.0.retention_days', 1);
+    expect($summary())->toBe('the last 1 day');
+
+    $component->set('form.backups.0.retention_days', 90);
+    expect($summary())->toBe('the last 90 days');
+
+    $component
+        ->set('form.backups.0.retention_policy', 'gfs')
+        ->set('form.backups.0.gfs_keep_daily', 7)
+        ->set('form.backups.0.gfs_keep_weekly', 4)
+        ->set('form.backups.0.gfs_keep_monthly', 12);
+    expect($summary())->toBe('GFS (7 daily, 4 weekly, 12 monthly)');
+
+    // Singular count renders through trans_choice so locales can inflect
+    $component
+        ->set('form.backups.0.gfs_keep_daily', 1)
+        ->set('form.backups.0.gfs_keep_weekly', 0)
+        ->set('form.backups.0.gfs_keep_monthly', 0);
+    expect($summary())->toBe('GFS (1 daily)');
+
+    $component->set('form.backups.0.retention_policy', 'forever');
+    expect($summary())->toBe('indefinitely');
+});
+
+test('backup summary reports incomplete when retention settings are blank', function () {
+    $user = User::factory()->create();
+    $volume = Volume::factory()->local()->create(['name' => 'Prod Backups']);
+
+    $component = Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.database_type', 'mysql')
+        ->set('form.connectionTestSuccess', true)
+        ->set('form.backups.0.volume_id', $volume->id)
+        ->set('form.backups.0.backup_schedule_id', dailySchedule()->id)
+        ->set('form.backups.0.database_selection_mode', 'all');
+
+    $isComplete = fn () => \App\Livewire\Forms\BackupForm::isComplete(
+        $component->get('form')->backups[0],
+        \App\Enums\DatabaseType::MYSQL,
+    );
+
+    // Days policy with blank retention_days → incomplete
+    $component
+        ->set('form.backups.0.retention_policy', 'days')
+        ->set('form.backups.0.retention_days', null);
+    expect($isComplete())->toBeFalse();
+
+    // GFS policy with every tier at 0 → incomplete
+    $component
+        ->set('form.backups.0.retention_policy', 'gfs')
+        ->set('form.backups.0.gfs_keep_daily', 0)
+        ->set('form.backups.0.gfs_keep_weekly', 0)
+        ->set('form.backups.0.gfs_keep_monthly', 0);
+    expect($isComplete())->toBeFalse();
+
+    // Filling a single tier is enough
+    $component->set('form.backups.0.gfs_keep_daily', 7);
+    expect($isComplete())->toBeTrue();
+});
+
+test('can create a server with multiple backup configurations', function () {
+    $user = User::factory()->create();
+    $volume1 = Volume::factory()->local()->create(['name' => 'Primary Volume']);
+    $volume2 = Volume::factory()->local()->create(['name' => 'Secondary Volume']);
+    $daily = dailySchedule();
+    $weekly = weeklySchedule();
+
+    Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.name', 'Multi-Backup Server')
+        ->set('form.database_type', 'mysql')
+        ->set('form.host', 'db.example.com')
+        ->set('form.port', 3306)
+        ->set('form.username', 'dbuser')
+        ->set('form.password', 'secret')
+        ->set('form.backups.0.volume_id', $volume1->id)
+        ->set('form.backups.0.backup_schedule_id', $daily->id)
+        ->set('form.backups.0.retention_policy', 'days')
+        ->set('form.backups.0.retention_days', 14)
+        ->set('form.backups.0.database_selection_mode', 'selected')
+        ->set('form.backups.0.database_names', ['critical_db'])
+        ->set('form.backups.0.database_names_input', 'critical_db')
+        ->call('addBackup')
+        ->assertCount('form.backups', 2)
+        ->set('form.backups.1.volume_id', $volume2->id)
+        ->set('form.backups.1.backup_schedule_id', $weekly->id)
+        ->set('form.backups.1.retention_policy', 'gfs')
+        ->set('form.backups.1.gfs_keep_daily', 7)
+        ->set('form.backups.1.gfs_keep_weekly', 4)
+        ->set('form.backups.1.gfs_keep_monthly', 12)
+        ->set('form.backups.1.database_selection_mode', 'all')
+        ->call('save')
+        ->assertHasNoErrors()
+        ->assertRedirect(route('database-servers.index'));
+
+    $server = DatabaseServer::where('name', 'Multi-Backup Server')->first();
+    expect($server)->not->toBeNull()
+        ->and($server->backups()->count())->toBe(2);
+
+    /** @var \App\Models\Backup $daily */
+    $dailyBackup = $server->backups->firstWhere('backup_schedule_id', $daily->id);
+    expect($dailyBackup->volume_id)->toBe($volume1->id)
+        ->and($dailyBackup->retention_policy)->toBe('days')
+        ->and($dailyBackup->retention_days)->toBe(14)
+        ->and($dailyBackup->database_names)->toBe(['critical_db']);
+
+    $weeklyBackup = $server->backups->firstWhere('backup_schedule_id', $weekly->id);
+    expect($weeklyBackup->volume_id)->toBe($volume2->id)
+        ->and($weeklyBackup->retention_policy)->toBe('gfs')
+        ->and($weeklyBackup->gfs_keep_daily)->toBe(7)
+        ->and($weeklyBackup->gfs_keep_weekly)->toBe(4)
+        ->and($weeklyBackup->gfs_keep_monthly)->toBe(12);
+});
+
+test('cannot remove the last remaining backup card', function () {
+    $user = User::factory()->create();
+
+    Livewire::actingAs($user)
+        ->test(Create::class)
+        ->set('form.database_type', 'mysql')
+        ->assertCount('form.backups', 1)
+        ->call('removeBackup', 0)
+        ->assertCount('form.backups', 1);
+});
