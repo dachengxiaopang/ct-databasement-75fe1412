@@ -1,0 +1,299 @@
+<?php
+
+namespace App\Services\Backup\Databases;
+
+use App\Enums\DatabaseType;
+use App\Models\DatabaseServer;
+use App\Services\Backup\DTO\DatabaseConnectionConfig;
+use App\Services\Backup\Filesystems\SftpFilesystem;
+use App\Services\SshTunnelService;
+
+class DatabaseProvider
+{
+    public function __construct(
+        private readonly SftpFilesystem $sftpFilesystem = new SftpFilesystem,
+        private readonly SshTunnelService $sshTunnelService = new SshTunnelService,
+    ) {}
+
+    /**
+     * Create a database interface instance for the given type.
+     */
+    public function make(DatabaseType $type): DatabaseInterface
+    {
+        return match ($type) {
+            DatabaseType::MYSQL => new MysqlDatabase,
+            DatabaseType::POSTGRESQL => new PostgresqlDatabase,
+            DatabaseType::SQLITE => new SqliteDatabase($this->sftpFilesystem),
+            DatabaseType::REDIS => new RedisDatabase,
+            DatabaseType::MONGODB => new MongodbDatabase,
+            DatabaseType::MSSQL => new MssqlDatabase,
+            DatabaseType::FIREBIRD => new FirebirdDatabase,
+        };
+    }
+
+    /**
+     * Create a configured database interface instance.
+     *
+     * @param  array<string, mixed>  $config
+     */
+    public function makeConfigured(DatabaseType $type, array $config): DatabaseInterface
+    {
+        $database = $this->make($type);
+        $database->setConfig($config);
+
+        return $database;
+    }
+
+    /**
+     * Create a configured database interface from a server model.
+     *
+     * Host and port are passed explicitly to support SSH tunnel overrides.
+     * Delegates to makeFromConfig() for non-SQLite types; SQLite is kept inline
+     * because its SSH config uses the Eloquent model directly, not the
+     * decrypted array shape carried by DatabaseConnectionConfig.
+     */
+    public function makeForServer(
+        DatabaseServer $server,
+        string $databaseName,
+        string $host,
+        int $port,
+        ?string $sourceDatabaseName = null,
+    ): DatabaseInterface {
+        if ($server->database_type === DatabaseType::SQLITE) {
+            $config = ['sqlite_path' => $databaseName];
+
+            if ($server->sshConfig !== null) {
+                $config['ssh_config'] = $server->sshConfig;
+            }
+
+            return $this->makeConfigured(DatabaseType::SQLITE, $config);
+        }
+
+        return $this->makeFromConfig(
+            DatabaseConnectionConfig::fromServer($server),
+            $databaseName,
+            $host,
+            $port,
+            $sourceDatabaseName,
+        );
+    }
+
+    /**
+     * Create a configured database interface from a DatabaseConnectionConfig DTO.
+     *
+     * Host and port are passed explicitly to support SSH tunnel overrides.
+     * $snapshotDumpFormat and $snapshotDumpPrivileges override the target's
+     * extra_config at restore time: both are properties of the snapshot file,
+     * not the destination server.
+     */
+    public function makeFromConfig(
+        DatabaseConnectionConfig $config,
+        string $databaseName,
+        string $host,
+        int $port,
+        ?string $sourceDatabaseName = null,
+        ?string $snapshotDumpFormat = null,
+        ?bool $snapshotDumpPrivileges = null,
+    ): DatabaseInterface {
+        if ($config->databaseType === DatabaseType::SQLITE) {
+            return $this->makeConfigured(DatabaseType::SQLITE, $this->sqliteConfig($databaseName, $config->sshConfig));
+        }
+
+        $extra = $config->extraConfig ?? [];
+        $dbConfig = $this->connectionConfig($config, $databaseName, $host, $port);
+        $dbConfig = $this->applyMongoConfig($dbConfig, $config->databaseType, $extra, $sourceDatabaseName);
+
+        if (! empty($extra['dump_flags'])) {
+            $dbConfig['dump_flags'] = $extra['dump_flags'];
+        }
+
+        if ($config->databaseType === DatabaseType::MYSQL && ! empty($extra['ssl_enabled'])) {
+            $dbConfig['ssl_enabled'] = true;
+        }
+
+        if ($config->databaseType === DatabaseType::POSTGRESQL
+            && ($snapshotDumpFormat ?? $extra['dump_format'] ?? null) === 'custom') {
+            $dbConfig['dump_format'] = 'custom';
+        }
+
+        if ($config->databaseType === DatabaseType::POSTGRESQL
+            && ($snapshotDumpPrivileges ?? ! empty($extra['dump_privileges']))) {
+            $dbConfig['dump_privileges'] = true;
+        }
+
+        // Optional short timeout used by interactive UI lookups; jobs leave
+        // it unset and fall back to each handler's longer default.
+        if (isset($extra['connect_timeout'])) {
+            $dbConfig['connect_timeout'] = (int) $extra['connect_timeout'];
+        }
+
+        return $this->makeConfigured($config->databaseType, $dbConfig);
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $sshConfig
+     * @return array<string, mixed>
+     */
+    private function sqliteConfig(string $databaseName, ?array $sshConfig): array
+    {
+        $dbConfig = ['sqlite_path' => $databaseName];
+
+        if ($sshConfig !== null) {
+            $dbConfig['ssh_config_array'] = $sshConfig;
+        }
+
+        return $dbConfig;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function connectionConfig(
+        DatabaseConnectionConfig $config,
+        string $databaseName,
+        string $host,
+        int $port,
+    ): array {
+        $dbConfig = [
+            'host' => $host,
+            'port' => $port,
+            'user' => $config->username,
+            'pass' => $config->password,
+        ];
+
+        if ($config->databaseType === DatabaseType::REDIS) {
+            return $dbConfig;
+        }
+
+        $dbConfig['database'] = $databaseName;
+
+        return $dbConfig;
+    }
+
+    /**
+     * @param  array<string, mixed>  $dbConfig
+     * @param  array<string, mixed>  $extra
+     * @return array<string, mixed>
+     */
+    private function applyMongoConfig(
+        array $dbConfig,
+        DatabaseType $databaseType,
+        array $extra,
+        ?string $sourceDatabaseName,
+    ): array {
+        if ($databaseType !== DatabaseType::MONGODB) {
+            return $dbConfig;
+        }
+
+        $dbConfig['auth_source'] = $extra['auth_source'] ?? 'admin';
+        if ($sourceDatabaseName !== null) {
+            $dbConfig['source_database'] = $sourceDatabaseName;
+        }
+
+        return $dbConfig;
+    }
+
+    /**
+     * Test a database connection, establishing an SSH tunnel first if configured.
+     *
+     * @return array{success: bool, message: string, details: array<string, mixed>}
+     */
+    public function testConnectionForServer(DatabaseServer $server): array
+    {
+        if ($server->database_type === DatabaseType::SQLITE) {
+            $config = ['sqlite_paths' => $server->resolveDatabaseNames()];
+            if ($server->sshConfig !== null) {
+                $config['ssh_config'] = $server->sshConfig;
+            }
+
+            $database = $this->makeConfigured(DatabaseType::SQLITE, $config);
+
+            return $database->testConnection();
+        }
+
+        if ($server->requiresSshTunnel()) {
+            $sshResult = $this->sshTunnelService->testConnection($server->sshConfig);
+            if (! $sshResult['success']) {
+                return ['success' => false, 'message' => 'SSH connection failed: '.$sshResult['message'], 'details' => []];
+            }
+        }
+
+        try {
+            [$host, $port] = $this->resolveHostAndPort($server);
+
+            $database = $this->makeForServer($server, $this->getConnectionDatabaseName($server), $host, $port);
+            $result = $database->testConnection();
+
+            if ($result['success'] && $server->requiresSshTunnel()) {
+                $result['details']['ssh_tunnel'] = true;
+                $result['details']['ssh_host'] = $server->sshConfig->host;
+            }
+
+            return $result;
+        } catch (\Throwable $e) {
+            return ['success' => false, 'message' => 'Connection test failed: '.$e->getMessage(), 'details' => []];
+        } finally {
+            $this->sshTunnelService->close();
+        }
+    }
+
+    /**
+     * List databases for a server, handling SSH tunnel lifecycle.
+     *
+     * @return array<string>
+     */
+    public function listDatabasesForServer(DatabaseServer $server): array
+    {
+        // SQLite identifies databases by configured file path. Connecting just
+        // to read back a basename loses the path; return the configured paths
+        // directly so callers (restore autocomplete, agent discovery) see them.
+        if ($server->database_type === DatabaseType::SQLITE) {
+            return $server->resolveDatabaseNames();
+        }
+
+        try {
+            [$host, $port] = $this->resolveHostAndPort($server);
+
+            $database = $this->makeForServer($server, $this->getConnectionDatabaseName($server), $host, $port);
+
+            return $database->listDatabases();
+        } finally {
+            $this->sshTunnelService->close();
+        }
+    }
+
+    /**
+     * Resolve host and port, establishing an SSH tunnel if needed.
+     *
+     * @return array{0: string, 1: int}
+     */
+    private function resolveHostAndPort(DatabaseServer $server): array
+    {
+        if ($server->requiresSshTunnel()) {
+            $tunnelEndpoint = $this->sshTunnelService->establish($server);
+
+            return [$tunnelEndpoint['host'], $tunnelEndpoint['port']];
+        }
+
+        return [$server->host ?? '', $server->port];
+    }
+
+    /**
+     * Get the database name to use for connection testing and listing.
+     */
+    private function getConnectionDatabaseName(DatabaseServer $server): string
+    {
+        if ($server->database_type === DatabaseType::SQLITE) {
+            $paths = $server->resolveDatabaseNames();
+
+            return $paths[0] ?? '';
+        }
+
+        return match ($server->database_type) {
+            DatabaseType::POSTGRESQL => 'postgres',
+            DatabaseType::MSSQL => 'master',
+            DatabaseType::FIREBIRD => $server->resolveDatabaseNames()[0] ?? '',
+            default => '',
+        };
+    }
+}
