@@ -21,7 +21,7 @@ jobs:
         # network and apply path fixups against the paths in coverage.xml.
         # Safe in this secret-bearing context because we never execute the
         # checked-out code — we only let the CLI read file paths.
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: ${{ github.event.workflow_run.head_repository.full_name }}
           ref: ${{ github.event.workflow_run.head_sha }}
